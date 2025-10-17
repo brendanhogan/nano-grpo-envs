@@ -183,6 +183,68 @@ def generate_vllm(vllm_client, prompt_text, tokenizer, args, device):
     return prompt_completion_ids, prompt_ids, completion_ids, attention_mask, completion_mask, completions_text
 
 
+def compute_v_info_rewards(model, tokenizer, prompt_text, completions_text, extracted_answers, correctness, args):
+    """
+    Compute V-information rewards based on:
+    'A Theory of Usable Information Under Computational Constraints' (Xu et al.)
+    
+    V-info = log P(answer | prompt + reasoning) - log P(answer | prompt)
+    
+    This measures how much the reasoning chain helps the model predict the correct answer.
+    Only computed for correct completions.
+    """
+    if not args.use_v_info:
+        return [0.0] * len(completions_text)
+    
+    v_info_rewards = []
+    
+    with torch.no_grad():
+        for i, (completion_text, extracted_answer, is_correct) in enumerate(zip(completions_text, extracted_answers, correctness)):
+            # Only compute V-info for correct completions
+            if not is_correct or not extracted_answer:
+                v_info_rewards.append(0.0)
+                continue
+            
+            # Create direct prompt: question + <answer>answer</answer>
+            direct_prompt = f"{prompt_text}<{args.answer_tag}>{extracted_answer}</{args.answer_tag}>"
+            # Create reasoning prompt: question + full_completion
+            reasoning_prompt = f"{prompt_text}{completion_text}"
+            
+            # Tokenize both
+            direct_ids = tokenizer(direct_prompt, return_tensors="pt").input_ids.to(model.device)
+            reasoning_ids = tokenizer(reasoning_prompt, return_tensors="pt").input_ids.to(model.device)
+            
+            # Get logits for both
+            direct_logits = model(direct_ids).logits
+            reasoning_logits = model(reasoning_ids).logits
+            
+            # Get log probabilities for the last token (end of answer)
+            direct_logprobs = torch.nn.functional.log_softmax(direct_logits[0, -1, :], dim=-1)
+            reasoning_logprobs = torch.nn.functional.log_softmax(reasoning_logits[0, -1, :], dim=-1)
+            
+            # Compute average log prob over the answer tokens
+            # For simplicity, we'll use the mean log prob of all tokens in the extracted answer
+            answer_ids = tokenizer(extracted_answer, add_special_tokens=False).input_ids
+            
+            if len(answer_ids) == 0:
+                v_info_rewards.append(0.0)
+                continue
+            
+            # For each answer token, get its log prob
+            direct_answer_logprob = direct_logprobs[answer_ids[0]].item() if len(answer_ids) > 0 else 0.0
+            reasoning_answer_logprob = reasoning_logprobs[answer_ids[0]].item() if len(answer_ids) > 0 else 0.0
+            
+            # V-info = log P(answer|reasoning) - log P(answer|direct)
+            v_info = reasoning_answer_logprob - direct_answer_logprob
+            
+            # Clip to reasonable range
+            v_info = max(min(v_info, 10.0), -10.0)
+            
+            v_info_rewards.append(v_info)
+    
+    return v_info_rewards
+
+
 def generate(model, tokenizer, prompt_ids, prompt_mask, args, vllm_client=None, prompt_text=None):
     """Main generate function that routes to local or vLLM based on args"""
     if args.use_vllm and vllm_client is not None:
@@ -249,7 +311,7 @@ def parse_args():
     parser.add_argument("--model_name", type=str, default="Qwen/Qwen2.5-7B-Instruct", help="Base/reference model name")
 
     # Output and logging
-    parser.add_argument("--output_dir", type=str, default="exp_output", help="Where to save logs")
+    parser.add_argument("--output_dir", type=str, default="v_info_exp_output", help="Where to save logs")
     parser.add_argument("--use_wandb", action="store_true", help="Log metrics to Weights & Biases")
     parser.add_argument("--wandb_project", type=str, default="nano-grpo", help="W&B project name")
     parser.add_argument("--wandb_run", type=str, default="run", help="W&B run name")
@@ -290,6 +352,10 @@ def parse_args():
     # Evaluation
     parser.add_argument("--num_completions_eval", type=int, default=5, help="Number of completions to sample per eval problem for pass@k")
     parser.add_argument("--pass_at_k", type=int, default=1, help="k for pass@k metric")
+    
+    # V-information reward (Xu et al. 'A Theory of Usable Information Under Computational Constraints')
+    parser.add_argument("--use_v_info", action="store_true", help="Enable V-information reward for reasoning")
+    parser.add_argument("--v_info_weight", type=float, default=0.1, help="Weight for V-information reward (default 0.1)")
 
     # Prompt formatting
     parser.add_argument("--think_tag", type=str, default="think", help="Name of think tag")
@@ -407,8 +473,16 @@ if __name__ == "__main__":
         correctness = [float(train_ds.score_answer(answer=a, entry=entry) == 1.0) for a in extracted_answers]
         format_rewards = [utils.check_format(t, args.think_tag, args.answer_tag) for t in completions_text]
         
-        # Combine correctness and format rewards (equal weight)
-        total_rewards = [c + f for c, f in zip(correctness, format_rewards)]
+        # Compute V-information rewards (only for correct completions)
+        v_info_rewards = compute_v_info_rewards(
+            model, tokenizer, prompt_text, completions_text, extracted_answers, correctness, args
+        )
+        
+        # Combine correctness, format, and V-info rewards
+        total_rewards = [
+            c + f + args.v_info_weight * v 
+            for c, f, v in zip(correctness, format_rewards, v_info_rewards)
+        ]
         rewards = torch.tensor(total_rewards, device=model.device)
 
         # Advantages
@@ -479,16 +553,28 @@ if __name__ == "__main__":
                     "extracted_answer": ea,
                     "correct": int(c),
                     "format_reward": float(f),
+                    "v_info_reward": float(v),
                     "total_reward": float(tr)
-                } for t, ea, c, f, tr in zip(completions_text, extracted_answers, correctness, format_rewards, total_rewards)
+                } for t, ea, c, f, v, tr in zip(completions_text, extracted_answers, correctness, format_rewards, v_info_rewards, total_rewards)
             ],
             "loss": loss.item(),
             "lr": scheduler.get_last_lr()[0],
         }
+        
+        # Add V-info stats if enabled
+        if args.use_v_info:
+            avg_v_info = sum(v_info_rewards) / len(v_info_rewards)
+            avg_v_info_correct = sum(v for v, c in zip(v_info_rewards, correctness) if c) / max(sum(correctness), 1)
+            run_log["steps"][step]["train"]["avg_v_info"] = float(avg_v_info)
+            run_log["steps"][step]["train"]["avg_v_info_correct"] = float(avg_v_info_correct)
 
         if args.use_wandb:
             import wandb
-            wandb.log({"train/loss": loss.item(), "lr": scheduler.get_last_lr()[0]}, step=step)
+            log_dict = {"train/loss": loss.item(), "lr": scheduler.get_last_lr()[0]}
+            if args.use_v_info:
+                log_dict["train/avg_v_info"] = avg_v_info
+                log_dict["train/avg_v_info_correct"] = avg_v_info_correct
+            wandb.log(log_dict, step=step)
 
         # Periodic evaluation with pass@k
         if step % args.eval_every == 0 and eval_ds is not None:

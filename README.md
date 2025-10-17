@@ -17,6 +17,7 @@ I have a lot of little ideas I want to test out, and so having something barebon
 ## Features
 
 - **Modern Optimizations**: vLLM server, Liger fused kernels, Accelerate multi-GPU
+- **V-Information Rewards**: Optional reward shaping based on [Xu et al. 2020](https://arxiv.org/abs/1906.07845) - rewards reasoning that actually helps the model
 - **Composite Datasets**: Mix multiple reasoning tasks with custom weights via reasoning_gym
 - **Clean Logging**: JSON logs + optional Weights & Biases integration
 - **Extensible**: Easy to adapt to new datasets and evaluation metrics
@@ -97,6 +98,10 @@ uv run main.py --use_vllm --use_liger
 - `--epsilon_low`, `--epsilon_high`: Clipping parameters for Liger loss
 - `--loss_type`: Liger loss type (default: "dr_grpo")
 
+### V-Information Rewards
+- `--use_v_info`: Enable V-information reward shaping (measures if reasoning actually helps)
+- `--v_info_weight`: Weight for V-info reward component (default: 0.1)
+
 ## Output Files
 
 - `output/run_log.json`: Complete training log with all examples
@@ -123,6 +128,28 @@ To adapt to new use cases, you mainly need to change the dataset loading in `rea
 4. **Training**: Uses GRPO loss (standard or Liger fused) to improve model based on rewards
 5. **Logging**: Tracks everything in structured JSON format
 
+## V-Information Rewards
+
+Based on *"A Theory of Usable Information Under Computational Constraints"* ([Xu et al. 2020](https://arxiv.org/abs/1906.07845)), V-information rewards measure whether reasoning actually helps the model reach the correct answer.
+
+**The idea**: Compare how confident the model is with vs. without reasoning:
+- `V-info = log P(answer | prompt + reasoning) - log P(answer | prompt only)`
+
+**Why it's useful**:
+- **High V-info**: Reasoning genuinely helped an uncertain model → reward it
+- **Low V-info**: Model already knew the answer → don't reward unnecessary reasoning
+- **Only for correct answers**: Avoids rewarding confident wrong answers
+
+This encourages the model to develop efficient, purposeful reasoning rather than generating performative "thinking" that doesn't actually contribute to solving the problem.
+
+```bash
+# Enable V-information rewards
+uv run main.py --use_v_info --use_vllm
+
+# Adjust the weight (default 0.1)
+uv run main.py --use_v_info --v_info_weight 0.2
+```
+
 ## Future Directions
 
 This is designed as a foundation for rapid experimentation. I'm interested in testing ideas around:
@@ -142,10 +169,13 @@ This is designed as a foundation for rapid experimentation. I'm interested in te
       "extracted_answer": "94",
       "correct": 1,
       "format_reward": 0.4,
-      "total_reward": 1.4
+      "v_info_reward": 2.3,
+      "total_reward": 1.63
     }
   ],
   "loss": 0.023,
+  "avg_v_info": 1.8,
+  "avg_v_info_correct": 2.3,
   "eval_metrics": {
     "accuracy": 85.0,
     "avg_format_reward": 0.35
